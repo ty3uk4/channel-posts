@@ -1,18 +1,27 @@
 """Публикация постов в Telegram-канал. Команды: test | publish."""
-import json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
+import json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 
 CHANNEL = "@restaraunt_assistant"
+API = os.environ.get("TG_API", "https://api.telegram.org")
 TZ = timezone(timedelta(hours=5))
 
 
-def call(method, **data):
+def call(method, photo=None, **data):
     token = os.environ.get("TG_TOKEN", "").strip()
     if not token:
         sys.exit("Секрет TG_TOKEN не найден или пустой")
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        json.dumps(data).encode(), {"Content-Type": "application/json"})
+    body, kind = json.dumps(data).encode(), "application/json"
+    if photo:  # картинка уходит формой
+        edge = uuid.uuid4().hex
+        body = b"".join(
+            f'--{edge}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+            for k, v in data.items())
+        body += (f'--{edge}\r\nContent-Disposition: form-data; name="photo"; filename="p.jpg"\r\n'
+                 "Content-Type: image/jpeg\r\n\r\n").encode()
+        body += photo + f"\r\n--{edge}--\r\n".encode()
+        kind = f"multipart/form-data; boundary={edge}"
+    req = urllib.request.Request(f"{API}/bot{token}/{method}", body, {"Content-Type": kind})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)["result"]
@@ -34,18 +43,33 @@ def test():
 
 
 def publish():
-    """Файлы posts/ГГГГ-ММ-ДД-название.txt, срок которых наступил."""
+    """Посты posts/ГГГГ-ММ-ДД-название.txt, срок которых наступил.
+
+    Рядом .jpg с тем же именем — уйдёт картинкой с подписью. Файл .json вместо .txt — опрос:
+    {"question": "...", "options": ["...", "..."]}.
+    """
     today = datetime.now(TZ).date().isoformat()
-    due = [p for p in sorted(pathlib.Path("posts").glob("*.txt")) if p.name[:10] <= today]
+    found = [p for p in pathlib.Path("posts").iterdir() if p.suffix in (".txt", ".json")]
+    due = sorted(p for p in found if p.name[:10] <= today)
     if not due:
         print("Сегодня публиковать нечего")
     for p in due:
-        text = p.read_text(encoding="utf-8").strip()
+        raw, picture = p.read_text(encoding="utf-8").strip(), p.with_suffix(".jpg")
+        photo = picture.read_bytes() if picture.exists() else None
+        if photo and len(raw) > 1024:
+            sys.exit(f"{p.name}: подпись длиннее 1024 знаков")
         # Сначала помечаем пост опубликованным, чтобы сбой не дал дубль в канале.
-        for cmd in (["git", "mv", str(p), f"published/{p.name}"],
+        files = [str(p)] + ([str(picture)] if photo else [])
+        for cmd in (["git", "mv", *files, "published/"],
                     ["git", "commit", "-m", f"Опубликован {p.name}"], ["git", "push"]):
             subprocess.run(cmd, check=True)
-        print(p.name, "id", call("sendMessage", chat_id=CHANNEL, text=text)["message_id"])
+        if p.suffix == ".json":
+            sent = call("sendPoll", chat_id=CHANNEL, is_anonymous=True, **json.loads(raw))
+        elif photo:
+            sent = call("sendPhoto", photo=photo, chat_id=CHANNEL, caption=raw)
+        else:
+            sent = call("sendMessage", chat_id=CHANNEL, text=raw)
+        print(p.name, "id", sent["message_id"])
 
 
 {"test": test, "publish": publish}[sys.argv[1]]()
